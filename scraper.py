@@ -1,19 +1,15 @@
-import logging
-import subprocess
 import time
 import pandas as pd
 from bs4 import BeautifulSoup
 from selenium import webdriver
-from selenium.webdriver import FirefoxProfile
 from selenium.webdriver.firefox.service import Service as FirefoxService
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.wait import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 import shutil
-import tempfile
+import uuid
+from pathlib import Path
 
 # Custom exceptions
 class ShipNotFound(Exception):
@@ -48,23 +44,27 @@ def inject_console_error_listener(driver):
 def setup_driver():
     print('Setting up driver')
     try:
+        profile_path = Path(r"C:\Users\shaugn\AppData\Roaming\Mozilla\Firefox\Profiles\ucrf1um4.default-release")
 
-        profile_path = r"C:\Users\shaugn\AppData\Roaming\Mozilla\Firefox\Profiles\ucrf1um4.default-release"
+        dest_root = Path(r"G:")
+        dest_root.mkdir(parents=True, exist_ok=True)
+        dest_profile = dest_root / f"{profile_path.name}_{uuid.uuid4().hex[:8]}"
 
-        temp_profile = tempfile.mkdtemp(prefix="fx_profile_")
-        shutil.copytree(profile_path, temp_profile, dirs_exist_ok=True)
+        # 3) Copy, ignoring lock files
+        def _ignore_lock_files(_dir, names):
+            # Firefox uses these locks in active profiles; skip them for a safe clone
+            locks = {"parent.lock", "lock", ".parentlock"}
+            return [n for n in names if n in locks]
+
+        shutil.copytree(profile_path, dest_profile, ignore=_ignore_lock_files)
 
         options = webdriver.FirefoxOptions()
-        # options.set_preference("profile", profile_path)
 
-        # profile = FirefoxProfile(profile_path)
-        # profile.set_preference("dom.webnotifications.enabled", False)
 
         options.add_argument("-profile")
-        options.add_argument(temp_profile)
+        options.add_argument(str(dest_profile))
 
 
-        # options.profile = profile_path
         # options.add_argument("--headless")
         options.binary_location = r"C:\Program Files\Mozilla Firefox\firefox.exe"
         options.page_load_strategy = 'eager'
@@ -77,25 +77,6 @@ def setup_driver():
     except Exception as e:
         print(e)
 
-
-# def setup_driver():
-#     print('Setting up driver')
-#     try:
-#         chromedriver_path = r"F:/projects/chromedriver.exe"
-#         options = Options()
-#         profile_path = r"C:\Users\shaugn\AppData\Local\Google\Chrome\User Data"
-#         profile_name = "Shaugn"
-#         options.add_argument(f"--user-data-dir={profile_path}")
-#         options.add_argument(f"--profile-directory={profile_name}")
-#         options.add_experimental_option("detach", True)
-#
-#         service = Service(executable_path=chromedriver_path)
-#         driver = webdriver.Chrome(service=service, options=options)
-#         return driver
-#
-#
-#     except Exception as e:
-#         print(e)
 
 def scrape_vessel_data(url, driver):
     max_retries = 3
@@ -237,7 +218,7 @@ def main(input_excel, output_excel, failed_urls_csv, num_groups=10):
 
 
 if __name__ == "__main__":
-    current = 1
+    current = 3
     input_excel = f'./lrv_list/lrv_{current}.xlsx'  # Path to input Excel with URLs (column "links")
     output_excel = f'./lrv_list_output/part{current}_output.xlsx'
     failed_urls_csv = f'./failed_urls/failed_urls_part_{current}.csv'
