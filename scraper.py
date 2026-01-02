@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import time
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -20,6 +22,9 @@ POOL_ROOT = Path(r"G:\selenium_profiles_pool")
 GECKO_PATH = r"F:\projects\geckodriver.exe"
 FIREFOX_BIN = r"C:\Program Files\Mozilla Firefox\firefox.exe"
 PAGE_LOAD_STRATEGY = "eager"  # or "normal"
+
+# Path to the post-run script
+REMOVE_PARENT_SCRIPT = Path(r"G:\selenium_profiles_pool\removeParent.py")
 
 # =============================
 # Exceptions
@@ -119,7 +124,7 @@ def scrape_vessel_data(url, driver):
         raise Exception("Still redirected to login page after retries.")
 
     # Accept T&C
-    accept_btn = WebDriverWait(driver, 8).until(
+    accept_btn = WebDriverWait(driver, 10).until(
         EC.presence_of_element_located((By.XPATH, "//button[contains(., 'Accept terms and conditions')]"))
     )
     driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
@@ -262,11 +267,37 @@ def main(input_excel, output_excel, failed_urls_csv, requested_groups=20):
     print(f"Failed URLs have been saved to {failed_urls_csv}")
 
 
-if __name__ == "__main__":
-    current = 6
-    input_excel = f'./lrv_list/lrv_{current}.xlsx'  # Path to input Excel with URLs (column "links")
-    output_excel = f'./lrv_list_output/part{current}_output.xlsx'
-    failed_urls_csv = f'./failed_urls/failed_urls_part_{current}.csv'
+def run_remove_parent(script_path: Path = REMOVE_PARENT_SCRIPT):
+    """Run the post-processing script once the main job completes.
+    Uses the current Python interpreter. Adjust if the script requires another environment.
+    """
+    try:
+        if not script_path.exists():
+            print(f"Post-run script not found: {script_path}")
+            return
+        print(f"Running post-run script: {script_path}")
+        # Use the same interpreter to execute the script
+        subprocess.run([sys.executable, str(script_path)], check=True)
+        print("Post-run script completed.")
+    except subprocess.CalledProcessError as e:
+        print(f"Post-run script exited with non-zero status: {e.returncode}")
+    except Exception as e:
+        print(f"Failed to run post-run script: {e}")
 
-    # Request up to 20 concurrent drivers; actual number depends on how many profiles are present in POOL_ROOT
-    main(input_excel, output_excel, failed_urls_csv, requested_groups=30)
+
+if __name__ == "__main__":
+    # current = 1
+
+    start = 69
+    end = 69
+
+    for current in range(start, end + 1):
+        print(f"current is {current}")
+        input_excel = f'./lrv_list/lrv_{current}.xlsx'  # Path to input Excel with URLs (column "links")
+        output_excel = f'./lrv_list_output/part{current}_output.xlsx'
+        failed_urls_csv = f'./failed_urls/failed_urls_part_{current}.csv'
+
+        # Request up to 20 concurrent drivers; actual number depends on how many profiles are present in POOL_ROOT
+        main(input_excel, output_excel, failed_urls_csv, requested_groups=20)
+
+        run_remove_parent()
