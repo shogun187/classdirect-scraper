@@ -286,10 +286,9 @@ def run_remove_parent(script_path: Path = REMOVE_PARENT_SCRIPT):
 
 
 if __name__ == "__main__":
-    # current = 1
-
-    start = 69
-    end = 69
+    start = 1
+    end = 10
+    requested_groups = 30
 
     for current in range(start, end + 1):
         print(f"current is {current}")
@@ -298,6 +297,6 @@ if __name__ == "__main__":
         failed_urls_csv = f'./failed_urls/failed_urls_part_{current}.csv'
 
         # Request up to 20 concurrent drivers; actual number depends on how many profiles are present in POOL_ROOT
-        main(input_excel, output_excel, failed_urls_csv, requested_groups=20)
+        main(input_excel, output_excel, failed_urls_csv, requested_groups=requested_groups)
 
         run_remove_parent()
