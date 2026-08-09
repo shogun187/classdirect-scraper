@@ -1,3 +1,6 @@
 .idea
 archive
 .venv
+lrv_list_output/
+lrv_list/
+failed_urls/
