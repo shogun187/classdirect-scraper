@@ -1,5 +1,6 @@
-import subprocess
-import sys
+import shutil
+import sqlite3
+import tempfile
 import time
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -11,20 +12,18 @@ from selenium.webdriver.support import expected_conditions as EC
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Tuple
-import itertools
 
 # =============================
 # Configuration
 # =============================
-# Point this to a directory that already contains multiple pre-copied Firefox profiles.
-# Each subfolder should be a standalone profile directory (i.e., contains prefs.js).
-POOL_ROOT = Path(r"G:\selenium_profiles_pool")
+# Your everyday Firefox profile, already logged into classdirect.lr.org.
+# We only ever READ its cookies.sqlite (via a copy) — never launch Firefox on it directly.
+WORKING_PROFILE = Path(
+    r"C:\Users\shaugn\AppData\Roaming\Mozilla\Firefox\Profiles\dgolexc8.default-release-2710549901826"
+)
 GECKO_PATH = r"F:\projects\geckodriver.exe"
 FIREFOX_BIN = r"C:\Program Files\Mozilla Firefox\firefox.exe"
 PAGE_LOAD_STRATEGY = "eager"  # or "normal"
-
-# Path to the post-run script
-REMOVE_PARENT_SCRIPT = Path(r"G:\selenium_profiles_pool\removeParent.py")
 
 # =============================
 # Exceptions
@@ -40,29 +39,58 @@ class ShipDetailsFailedToLoad(Exception):
 
 
 # =============================
-# Utilities for profile pool
+# Auth cookie extraction / lightweight profiles
 # =============================
 
-def discover_profiles(root: Path) -> List[Path]:
-    """Return a list of valid, unlocked profile dirs under `root`.
-    A valid profile is a directory containing prefs.js and not currently locked.
+def read_role_cookie(profile: Path) -> Tuple[str, List[str], list]:
+    """Read the classdirect.lr.org 'role' session cookie out of a profile's
+    cookies.sqlite. Copies the DB first since Firefox may hold a lock on it.
+    Returns (create_table_sql, column_names, matching_rows).
     """
-    if not root.exists():
-        raise FileNotFoundError(f"Profile pool root not found: {root}")
+    db = profile / "cookies.sqlite"
+    if not db.exists():
+        raise FileNotFoundError(f"cookies.sqlite not found in {profile}")
 
-    profiles: List[Path] = []
-    for p in root.iterdir():
-        if not p.is_dir():
-            continue
-        # Basic sanity check for a FF profile dir
-        if not (p / "prefs.js").exists():
-            continue
-        # Skip profiles that appear locked
-        locked_files = {"parent.lock", "lock", ".parentlock"}
-        if any((p / lf).exists() for lf in locked_files):
-            continue
-        profiles.append(p)
-    return profiles
+    tmp = Path(tempfile.gettempdir()) / f"cd_cookies_{int(time.time() * 1000)}.sqlite"
+    shutil.copy2(db, tmp)
+    try:
+        con = sqlite3.connect(str(tmp))
+        schema = con.execute(
+            "SELECT sql FROM sqlite_master WHERE name='moz_cookies'"
+        ).fetchone()[0]
+        cols = [d[1] for d in con.execute("PRAGMA table_info(moz_cookies)").fetchall()]
+        rows = con.execute(
+            "SELECT * FROM moz_cookies WHERE host='classdirect.lr.org' AND name='role'"
+        ).fetchall()
+        con.close()
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+    if not rows:
+        raise RuntimeError(
+            f"No 'role' cookie found for classdirect.lr.org in {profile}. "
+            "Log into classdirect.lr.org in that profile first."
+        )
+    return schema, cols, rows
+
+
+def build_cookie_profile(schema: str, cols: List[str], rows: list) -> Path:
+    """Create a throwaway Firefox profile dir containing only the given cookie rows."""
+    profile = Path(tempfile.mkdtemp(prefix="cd_cookie_profile_"))
+    con = sqlite3.connect(str(profile / "cookies.sqlite"))
+    con.execute(schema)
+    id_idx = cols.index("id")
+    insert_cols = [c for c in cols if c != "id"]
+    placeholders = ",".join("?" for _ in insert_cols)
+    sql = f"INSERT INTO moz_cookies ({','.join(insert_cols)}) VALUES ({placeholders})"
+    for row in rows:
+        con.execute(sql, [v for i, v in enumerate(row) if i != id_idx])
+    con.commit()
+    con.close()
+    return profile
 
 
 # =============================
@@ -192,16 +220,18 @@ def scrape_fields(soup):
 # Parallel orchestration
 # =============================
 
-def process_group(url_group: List[str], profile_dir: Path) -> Tuple[list, list]:
-    """Processes a group of URLs using one persistent driver and a dedicated profile.
+def process_group(url_group: List[str], worker_id: int, schema: str, cols: List[str], rows: list) -> Tuple[list, list]:
+    """Processes a group of URLs using one persistent driver on a throwaway,
+    cookie-only profile built from the shared 'role' session cookie.
     Returns (results, failed_urls)
     """
+    profile_dir = build_cookie_profile(schema, cols, rows)
     driver = setup_driver_with_profile(profile_dir)
     group_results, group_failed = [], []
     try:
         for url in url_group:
             try:
-                print(f"[{profile_dir.name}] Processing URL: {url}")
+                print(f"[worker {worker_id}] Processing URL: {url}")
                 result = scrape_vessel_data(url, driver)
                 group_results.append(result)
             except ShipDetailsFailedToLoad:
@@ -214,6 +244,7 @@ def process_group(url_group: List[str], profile_dir: Path) -> Tuple[list, list]:
             driver.quit()
         except Exception:
             pass
+        shutil.rmtree(profile_dir, ignore_errors=True)
     return group_results, group_failed
 
 
@@ -223,14 +254,12 @@ def partition(lst: List[str], n: int) -> List[List[str]]:
 
 
 def main(input_excel, output_excel, failed_urls_csv, requested_groups=20):
-    # Discover available profiles
-    profiles = discover_profiles(POOL_ROOT)
-    if not profiles:
-        raise RuntimeError(f"No valid profiles found under {POOL_ROOT}. Prepare a pool first.")
+    # Pull the shared session cookie once; each worker gets its own throwaway
+    # profile built from it (no more pre-copied profile pool).
+    schema, cols, rows = read_role_cookie(WORKING_PROFILE)
 
-    # Cap concurrency to available profiles
-    num_groups = min(requested_groups, len(profiles))
-    print(f"Using {num_groups} parallel drivers (profiles available: {len(profiles)})")
+    num_groups = requested_groups
+    print(f"Using {num_groups} parallel drivers (shared session cookie)")
 
     # Read URLs
     url_df = pd.read_excel(input_excel)
@@ -239,15 +268,12 @@ def main(input_excel, output_excel, failed_urls_csv, requested_groups=20):
     # Partition URLs
     groups = partition(all_urls, num_groups)
 
-    # Assign one unique profile per group
-    assigned_profiles = profiles[:num_groups]
-
     all_results, all_failed = [], []
 
     with ThreadPoolExecutor(max_workers=num_groups) as executor:
         futures = [
-            executor.submit(process_group, group, prof)
-            for group, prof in zip(groups, assigned_profiles)
+            executor.submit(process_group, group, worker_id, schema, cols, rows)
+            for worker_id, group in enumerate(groups)
         ]
         for future in as_completed(futures):
             try:
@@ -267,27 +293,9 @@ def main(input_excel, output_excel, failed_urls_csv, requested_groups=20):
     print(f"Failed URLs have been saved to {failed_urls_csv}")
 
 
-def run_remove_parent(script_path: Path = REMOVE_PARENT_SCRIPT):
-    """Run the post-processing script once the main job completes.
-    Uses the current Python interpreter. Adjust if the script requires another environment.
-    """
-    try:
-        if not script_path.exists():
-            print(f"Post-run script not found: {script_path}")
-            return
-        print(f"Running post-run script: {script_path}")
-        # Use the same interpreter to execute the script
-        subprocess.run([sys.executable, str(script_path)], check=True)
-        print("Post-run script completed.")
-    except subprocess.CalledProcessError as e:
-        print(f"Post-run script exited with non-zero status: {e.returncode}")
-    except Exception as e:
-        print(f"Failed to run post-run script: {e}")
-
-
 if __name__ == "__main__":
     start = 1
-    end = 10
+    end = 1
     requested_groups = 30
 
     for current in range(start, end + 1):
@@ -296,7 +304,4 @@ if __name__ == "__main__":
         output_excel = f'./lrv_list_output/part{current}_output.xlsx'
         failed_urls_csv = f'./failed_urls/failed_urls_part_{current}.csv'
 
-        # Request up to 20 concurrent drivers; actual number depends on how many profiles are present in POOL_ROOT
         main(input_excel, output_excel, failed_urls_csv, requested_groups=requested_groups)
-
-        run_remove_parent()
